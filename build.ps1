@@ -8,24 +8,24 @@ $VenvPip = Join-Path $RootDir '.venv\Scripts\pip.exe'
 $PyInstallerExe = Join-Path $RootDir '.venv\Scripts\pyinstaller.exe'
 
 if (-not (Test-Path $VenvPython)) {
-    throw "Не найден .venv. Сначала создайте окружение и установите requirements.txt."
+    throw "Missing .venv. Create a virtual environment and install requirements.txt first."
 }
 
 $ErrorActionPreference = 'Continue'
 if (-not (Test-Path $PyInstallerExe)) {
-    Write-Output "Устанавливаю PyInstaller в .venv..."
+    Write-Output "Installing PyInstaller into .venv..."
     & $VenvPip install pyinstaller
     if ($LASTEXITCODE -ne 0) {
-        throw "Не удалось установить PyInstaller ($LASTEXITCODE)."
+        throw "Failed to install PyInstaller ($LASTEXITCODE)."
     }
 }
 
 if (-not (Test-Path (Join-Path $RootDir 'assets\app.ico'))) {
     & $VenvPython (Join-Path $RootDir 'icon_gen.py')
-    if ($LASTEXITCODE -ne 0) { throw "Ошибка генерации иконки" }
+    if ($LASTEXITCODE -ne 0) { throw "Failed to generate icon." }
 }
 
-Write-Output "Собираю VideoDownloader.exe..."
+Write-Output "Building VideoDownloader.exe..."
 & $PyInstallerExe `
     --noconfirm `
     --clean `
@@ -40,7 +40,7 @@ Write-Output "Собираю VideoDownloader.exe..."
     app.py
 
 if ($LASTEXITCODE -ne 0) {
-    throw "Сборка PyInstaller завершилась с ошибкой ($LASTEXITCODE)."
+    throw "PyInstaller build failed ($LASTEXITCODE)."
 }
 $ErrorActionPreference = 'Stop'
 
@@ -59,6 +59,6 @@ Copy-Item (Join-Path $RootDir 'assets\app.ico') (Join-Path $StageDir 'assets\app
 
 Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
 
-Write-Output "Готово:"
+Write-Output "Done:"
 Write-Output "  EXE: $RootDir\dist\VideoDownloader.exe"
 Write-Output "  ZIP: $ZipPath"

@@ -11,6 +11,7 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from typing import Any
 
 from downloader import (
     APP_DIR,
@@ -18,6 +19,7 @@ from downloader import (
     BUNDLE_DIR,
     QUALITY_PRESETS,
     download_url,
+    ensure_premiere_compatible,
     find_ffmpeg,
     find_yt_dlp,
 )
@@ -62,28 +64,31 @@ def _default_download_dir() -> Path:
     return Path.home() / "VideoDownloader"
 
 
-def _load_config() -> dict[str, str]:
-    defaults = {
+def _load_config() -> dict[str, Any]:
+    defaults: dict[str, Any] = {
         "output_dir": str(_default_download_dir()),
         "quality": "best",
         "cookies_browser": "none",
         "cookies_file": "",
+        "premiere_h264": True,
     }
     if not CONFIG_PATH.is_file():
         return defaults
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            for key in defaults:
+            for key in ("output_dir", "quality", "cookies_browser", "cookies_file"):
                 val = data.get(key)
                 if isinstance(val, str) and (val or key == "cookies_file"):
                     defaults[key] = val
+            if isinstance(data.get("premiere_h264"), bool):
+                defaults["premiere_h264"] = data["premiere_h264"]
     except (OSError, json.JSONDecodeError):
         pass
     return defaults
 
 
-def _save_config(cfg: dict[str, str]) -> None:
+def _save_config(cfg: dict[str, Any]) -> None:
     try:
         CONFIG_PATH.write_text(
             json.dumps(cfg, ensure_ascii=False, indent=2),
@@ -372,6 +377,38 @@ class VideoDownloaderApp:
             pady=2,
         ).pack(side="left")
 
+        # Premiere Pro compatibility row
+        premiere_row = tk.Frame(folder_card, bg=BG_CARD)
+        premiere_row.pack(fill="x", pady=(10, 0))
+
+        self.premiere_var = tk.BooleanVar(value=bool(self.config_data.get("premiere_h264", True)))
+        self.premiere_check = tk.Checkbutton(
+            premiere_row,
+            text="Совместимость с Premiere Pro (автоконвертация VP9/AV1 → H.264)",
+            variable=self.premiere_var,
+            command=self._persist_settings,
+            bg=BG_CARD,
+            fg=FG_PRIMARY,
+            activebackground=BG_CARD,
+            activeforeground=FG_PRIMARY,
+            selectcolor=BG_INPUT,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+            font=("Segoe UI", 9),
+        )
+        self.premiere_check.pack(side="left")
+
+        self.fix_premiere_btn = self._make_button(
+            premiere_row,
+            text="Починить папку для Premiere",
+            command=self._fix_folder_for_premiere,
+            font=("Segoe UI", 9),
+            padx=10,
+            pady=3,
+        )
+        self.fix_premiere_btn.pack(side="right")
+
         # Optional cookies.txt row (shown when "Файл cookies.txt..." is selected)
         self.cookies_row = tk.Frame(folder_card, bg=BG_CARD)
         tk.Label(
@@ -611,6 +648,7 @@ class VideoDownloaderApp:
             "quality": quality_key,
             "cookies_browser": browser_key,
             "cookies_file": self.cookies_file_var.get().strip(),
+            "premiere_h264": bool(self.premiere_var.get()),
         }
         _save_config(self.config_data)
 
@@ -730,11 +768,64 @@ class VideoDownloaderApp:
             self.stop_btn.configure(state="normal", bg=BTN_DANGER)
             self.clean_btn.configure(state="disabled")
             self.clear_btn.configure(state="disabled")
+            self.fix_premiere_btn.configure(state="disabled")
         else:
             self.download_btn.configure(state="normal", bg=ACCENT)
             self.stop_btn.configure(state="disabled", bg=BTN_SECONDARY)
             self.clean_btn.configure(state="normal")
             self.clear_btn.configure(state="normal")
+            self.fix_premiere_btn.configure(state="normal")
+
+    def _fix_folder_for_premiere(self) -> None:
+        if self.is_downloading:
+            return
+        folder_str = self.folder_var.get().strip()
+        folder = Path(folder_str) if folder_str else None
+        if not folder or not folder.is_dir():
+            messagebox.showwarning("Папка не найдена", "Укажите существующую папку с видео.", parent=self.root)
+            return
+
+        mp4_files = sorted(folder.glob("*.mp4"))
+        if not mp4_files:
+            messagebox.showinfo("Нет файлов", "В выбранной папке нет .mp4 файлов.", parent=self.root)
+            return
+
+        self.cancel_event.clear()
+        self._set_busy(True)
+        self.progress_bar["value"] = 0
+        self.status_var.set(f"Проверка кодеков ({len(mp4_files)} файлов)...")
+        self.progress_detail_var.set("")
+        self._append_log(f"--- Проверка {len(mp4_files)} MP4 в {folder} для Premiere Pro ---", "info")
+
+        thread = threading.Thread(
+            target=self._fix_folder_worker,
+            args=(mp4_files,),
+            daemon=True,
+        )
+        thread.start()
+
+    def _fix_folder_worker(self, mp4_files: list[Path]) -> None:
+        total = len(mp4_files)
+        converted_count = 0
+        fail_count = 0
+
+        for idx, path in enumerate(mp4_files, start=1):
+            if self.cancel_event.is_set():
+                break
+            pct = (idx - 1) / total * 100.0
+            self.ui_queue.put(("progress", pct))
+            self.ui_queue.put(("status", (f"Проверка {idx} из {total}...", path.name)))
+            try:
+                converted, msg = ensure_premiere_compatible(path)
+                if converted:
+                    converted_count += 1
+                    self.ui_queue.put(("log", (f"  ✓ {path.name}: {msg}", "success")))
+            except Exception as exc:
+                fail_count += 1
+                self.ui_queue.put(("log", (f"  ✗ {path.name}: {exc}", "error")))
+
+        self.ui_queue.put(("progress", 100.0))
+        self.ui_queue.put(("done_fix", (converted_count, fail_count, total, self.cancel_event.is_set())))
 
     def _start_downloads(self) -> None:
         if self.is_downloading:
@@ -769,6 +860,7 @@ class VideoDownloaderApp:
         quality_key = self.config_data["quality"]
         cookies_browser = self.config_data["cookies_browser"]
         cookies_file = self.config_data["cookies_file"]
+        premiere_h264 = bool(self.config_data.get("premiere_h264", True))
 
         self.cancel_event.clear()
         self._set_busy(True)
@@ -779,7 +871,7 @@ class VideoDownloaderApp:
 
         thread = threading.Thread(
             target=self._download_worker,
-            args=(urls, output_dir, quality_key, cookies_browser, cookies_file),
+            args=(urls, output_dir, quality_key, cookies_browser, cookies_file, premiere_h264),
             daemon=True,
         )
         thread.start()
@@ -807,6 +899,7 @@ class VideoDownloaderApp:
         quality_key: str,
         cookies_browser: str,
         cookies_file: str,
+        premiere_h264: bool,
     ) -> None:
         total = len(urls)
         ok_count = 0
@@ -831,7 +924,9 @@ class VideoDownloaderApp:
                     return
                 if "No CSRF token set by Instagram API" in line:
                     return
-                if line.startswith("WARNING:"):
+                if line.startswith("INFO:"):
+                    self.ui_queue.put(("log", ("  " + line[5:].strip(), "info")))
+                elif line.startswith("WARNING:"):
                     self.ui_queue.put(("log", ("  " + line, "warning")))
 
             res = download_url(
@@ -840,6 +935,7 @@ class VideoDownloaderApp:
                 quality_key=quality_key,
                 cookies_browser=cookies_browser,
                 cookies_file=cookies_file,
+                premiere_compatible=premiere_h264,
                 on_progress=on_progress,
                 on_log=on_log,
                 is_cancelled=self.cancel_event.is_set,
@@ -903,6 +999,30 @@ class VideoDownloaderApp:
                         self.progress_detail_var.set("")
                         self._append_log(
                             f"--- Завершено: успешно {ok_count}, ошибок {fail_count} ---",
+                            "warning",
+                        )
+                elif kind == "done_fix":
+                    converted_count, fail_count, total, cancelled = payload  # type: ignore[misc]
+                    self._set_busy(False)
+                    if cancelled:
+                        self.status_var.set(f"Проверка остановлена (сконвертировано {converted_count})")
+                        self.progress_detail_var.set("")
+                    elif fail_count == 0:
+                        self.status_var.set(
+                            f"Готово! Сконвертировано для Premiere: {converted_count} из {total}"
+                        )
+                        self.progress_detail_var.set("Все MP4 совместимы с Premiere Pro")
+                        self._append_log(
+                            f"--- Проверка завершена: сконвертировано {converted_count} из {total} ---",
+                            "success",
+                        )
+                    else:
+                        self.status_var.set(
+                            f"Проверка завершена: сконвертировано {converted_count}, ошибок {fail_count}"
+                        )
+                        self.progress_detail_var.set("")
+                        self._append_log(
+                            f"--- Проверка завершена: сконвертировано {converted_count}, ошибок {fail_count} ---",
                             "warning",
                         )
         except queue.Empty:

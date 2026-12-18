@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,21 +25,36 @@ QUALITY_PRESETS: dict[str, tuple[str, dict[str, Any]]] = {
     "best": (
         "Лучшее качество (MP4)",
         {
-            "format": "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+            "format": (
+                "bv*[vcodec^=avc]+ba[acodec^=mp4a]/"
+                "bv*[vcodec^=avc]+ba/"
+                "bv*[ext=mp4]+ba[ext=m4a]/"
+                "b[ext=mp4]/bv*+ba/b"
+            ),
             "merge_output_format": "mp4",
         },
     ),
     "1080p": (
         "До 1080p (MP4)",
         {
-            "format": "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
+            "format": (
+                "bv*[height<=1080][vcodec^=avc]+ba[acodec^=mp4a]/"
+                "bv*[height<=1080][vcodec^=avc]+ba/"
+                "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/"
+                "bv*[height<=1080]+ba/b[height<=1080]/b"
+            ),
             "merge_output_format": "mp4",
         },
     ),
     "720p": (
         "До 720p (MP4)",
         {
-            "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
+            "format": (
+                "bv*[height<=720][vcodec^=avc]+ba[acodec^=mp4a]/"
+                "bv*[height<=720][vcodec^=avc]+ba/"
+                "bv*[height<=720][ext=mp4]+ba[ext=m4a]/"
+                "bv*[height<=720]+ba/b[height<=720]/b"
+            ),
             "merge_output_format": "mp4",
         },
     ),
@@ -105,6 +122,120 @@ def find_ffmpeg() -> str | None:
         for exe in winget_root.rglob("ffmpeg.exe"):
             return str(exe)
     return None
+
+
+def find_ffprobe() -> str | None:
+    """Return path to ffprobe executable next to ffmpeg or on PATH."""
+    ffmpeg = find_ffmpeg()
+    if ffmpeg:
+        sibling = Path(ffmpeg).with_name("ffprobe.exe" if sys.platform == "win32" else "ffprobe")
+        if sibling.is_file():
+            return str(sibling)
+    return shutil.which("ffprobe")
+
+
+def _subprocess_flags() -> int:
+    return subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def probe_codecs(video_path: Path) -> tuple[str | None, str | None]:
+    """Return (video_codec, audio_codec) for the given media file via ffprobe."""
+    ffprobe = find_ffprobe()
+    if not ffprobe or not video_path.is_file():
+        return None, None
+
+    def _query(select_stream: str) -> str | None:
+        res = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                select_stream,
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "default=nw=1:nk=1",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_subprocess_flags(),
+        )
+        if res.returncode != 0:
+            return None
+        val = res.stdout.strip().splitlines()
+        return val[0].strip().lower() if val else None
+
+    return _query("v:0"), _query("a:0")
+
+
+def ensure_premiere_compatible(video_path: Path) -> tuple[bool, str]:
+    """Transcode VP9/AV1 or non-AAC MP4 streams to Premiere-friendly H.264 + AAC.
+
+    Returns (converted, info_message).
+    """
+    if not video_path.is_file():
+        return False, "Файл не найден"
+
+    vcodec, acodec = probe_codecs(video_path)
+    if vcodec is None:
+        return False, "Пропуск проверки кодека (ffprobe недоступен)"
+
+    need_v = vcodec not in ("h264", "avc1")
+    need_a = acodec is not None and acodec not in ("aac", "mp3", "alac")
+
+    if not need_v and not need_a:
+        return False, f"Кодек {vcodec} уже совместим"
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return False, f"Видео в кодеке {vcodec}, но ffmpeg не найден для конвертации"
+
+    tmp_path = video_path.with_name(f"{video_path.stem}.premiere_tmp.mp4")
+    if tmp_path.exists():
+        tmp_path.unlink(missing_ok=True)
+
+    cmd: list[str] = [
+        ffmpeg,
+        "-y",
+        "-i",
+        str(video_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+    ]
+    if need_v:
+        cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p"])
+    else:
+        cmd.extend(["-c:v", "copy"])
+
+    if acodec is not None:
+        if need_a:
+            cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+        else:
+            cmd.extend(["-c:a", "copy"])
+
+    cmd.extend(["-movflags", "+faststart", str(tmp_path)])
+
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=_subprocess_flags(),
+    )
+    if res.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+        tmp_path.unlink(missing_ok=True)
+        err_tail = (res.stderr or "").strip().splitlines()[-1:] or ["ошибка ffmpeg"]
+        raise RuntimeError(f"Ошибка конвертации в H.264: {err_tail[0]}")
+
+    os.replace(tmp_path, video_path)
+    return True, f"Сконвертировано для Premiere Pro ({vcodec} → H.264)"
 
 
 def _is_cookie_db_error(raw_error: str) -> bool:
@@ -206,6 +337,7 @@ def download_url(
     quality_key: str = "best",
     cookies_browser: str = "none",
     cookies_file: str = "",
+    premiere_compatible: bool = True,
     on_progress: Callable[[float, str], None] | None = None,
     on_log: Callable[[str], None] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
@@ -305,6 +437,15 @@ def download_url(
                     final_path = info.get("_filename")
             if not final_path and saved_paths:
                 final_path = saved_paths[-1]
+
+            if premiere_compatible and quality_key != "audio" and final_path:
+                final_file = Path(final_path)
+                if final_file.is_file():
+                    if on_progress:
+                        on_progress(100.0, "Проверка кодека для Premiere Pro...")
+                    converted, msg = ensure_premiere_compatible(final_file)
+                    if converted and on_log:
+                        on_log(f"INFO: {msg}")
 
             if on_progress:
                 on_progress(100.0, "Готово")
